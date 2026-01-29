@@ -113,11 +113,15 @@ pub enum QuantizationType {
 
 /// Parameters for configuring Parakeet model loading.
 ///
-/// Controls model quantization settings for balancing performance vs accuracy.
+/// Controls model quantization and execution provider settings for balancing performance vs accuracy.
 #[derive(Debug, Clone, Default)]
 pub struct ParakeetModelParams {
     /// The quantization type to use for the model
     pub quantization: QuantizationType,
+    /// Whether to use OpenVINO execution provider (default: false = CPU)
+    pub use_openvino: bool,
+    /// Device type for OpenVINO EP: "CPU", "GPU", "NPU", or "AUTO" (default: "CPU")
+    pub device: Option<String>,
 }
 
 impl ParakeetModelParams {
@@ -135,6 +139,8 @@ impl ParakeetModelParams {
     pub fn fp32() -> Self {
         Self {
             quantization: QuantizationType::FP32,
+            use_openvino: false,
+            device: None,
         }
     }
 
@@ -152,6 +158,8 @@ impl ParakeetModelParams {
     pub fn int8() -> Self {
         Self {
             quantization: QuantizationType::Int8,
+            use_openvino: false,
+            device: None,
         }
     }
 
@@ -169,7 +177,31 @@ impl ParakeetModelParams {
     /// let params = ParakeetModelParams::quantized(QuantizationType::Int8);
     /// ```
     pub fn quantized(quantization: QuantizationType) -> Self {
-        Self { quantization }
+        Self { 
+            quantization,
+            use_openvino: false,
+            device: None,
+        }
+    }
+
+    /// Configure to use OpenVINO execution provider with specified device.
+    ///
+    /// # Arguments
+    ///
+    /// * `device` - Device type: "CPU", "GPU", "NPU", or "AUTO"
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use transcribe_rs::engines::parakeet::ParakeetModelParams;
+    ///
+    /// // Use OpenVINO with NPU for hardware acceleration
+    /// let params = ParakeetModelParams::int8().with_openvino("NPU");
+    /// ```
+    pub fn with_openvino(mut self, device: impl Into<String>) -> Self {
+        self.use_openvino = true;
+        self.device = Some(device.into());
+        self
     }
 }
 
@@ -262,7 +294,10 @@ impl TranscriptionEngine for ParakeetEngine {
             QuantizationType::FP32 => false,
             QuantizationType::Int8 => true,
         };
-        let model = ParakeetModel::new(model_path, quantized)?;
+        let model = ParakeetModel::builder(model_path)
+            .quantized(quantized)
+            .set_openvino(params.use_openvino, params.device)
+            .build()?;
 
         self.model = Some(model);
         self.loaded_model_path = Some(model_path.to_path_buf());

@@ -1,14 +1,15 @@
 use ndarray::{Array, Array1, Array2, Array3, ArrayD, ArrayViewD, IxDyn};
 use once_cell::sync::Lazy;
-use ort::execution_providers::CPUExecutionProvider;
+use ort::execution_providers::{CPUExecutionProvider, OpenVINOExecutionProvider};
 use ort::inputs;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
+use std::path::{Path, PathBuf};
+
 use ort::value::TensorRef;
 use regex::Regex;
 
 use std::fs;
-use std::path::Path;
 
 pub type DecoderState = (Array3<f32>, Array3<f32>);
 
@@ -58,10 +59,51 @@ impl Drop for ParakeetModel {
 }
 
 impl ParakeetModel {
-    pub fn new<P: AsRef<Path>>(model_dir: P, quantized: bool) -> Result<Self, ParakeetError> {
-        let encoder = Self::init_session(&model_dir, "encoder-model", None, quantized)?;
-        let decoder_joint = Self::init_session(&model_dir, "decoder_joint-model", None, quantized)?;
-        let preprocessor = Self::init_session(&model_dir, "nemo128", None, false)?;
+    fn validate_device_type(device: &str) -> Result<(), ParakeetError> {
+        const ALLOWED_DEVICES: &[&str] = &["CPU", "GPU", "NPU", "AUTO"];
+        
+        let upper = device.to_uppercase();
+        if ALLOWED_DEVICES.iter().any(|&d| d == upper) {
+            Ok(())
+        } else {
+            Err(ParakeetError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid OpenVINO device '{}'. Allowed: {:?}", device, ALLOWED_DEVICES)
+            )))
+        }
+    }
+
+    pub fn new<P: AsRef<Path>>(
+        model_dir: P,
+        quantized: bool,
+        use_openvino: bool,
+        device: Option<String>,
+    ) -> Result<Self, ParakeetError> {
+        Self::builder(model_dir)
+            .quantized(quantized)
+            .set_openvino(use_openvino, device)
+            .build()
+    }
+
+    /// Creates a builder for ParakeetModel.
+    ///
+    /// # Arguments
+    ///
+    /// * `model_dir` - Directory containing model files (encoder, decoder, preprocessor)
+    pub fn builder<P: AsRef<Path>>(model_dir: P) -> ParakeetModelBuilder {
+        ParakeetModelBuilder::new(model_dir)
+    }
+
+    /// Internal method to initialize the model with all parameters.
+    fn load(
+        model_dir: PathBuf,
+        quantized: bool,
+        use_openvino: bool,
+        device: Option<String>,
+    ) -> Result<Self, ParakeetError> {
+        let encoder = Self::init_session(&model_dir, "encoder-model", None, quantized, use_openvino, device.clone())?;
+        let decoder_joint = Self::init_session(&model_dir, "decoder_joint-model", None, quantized, use_openvino, device.clone())?;
+        let preprocessor = Self::init_session(&model_dir, "nemo128", None, false, use_openvino, device)?;
 
         let (vocab, blank_idx) = Self::load_vocab(&model_dir)?;
         let vocab_size = vocab.len();
@@ -87,8 +129,41 @@ impl ParakeetModel {
         model_name: &str,
         intra_threads: Option<usize>,
         try_quantized: bool,
+        use_openvino: bool,
+        device: Option<String>,
     ) -> Result<Session, ParakeetError> {
-        let providers = vec![CPUExecutionProvider::default().build()];
+        // Build execution providers based on configuration
+        let providers = if use_openvino {
+            let device_type = device.as_deref().unwrap_or("CPU");
+            
+            // Validate device name for security
+            Self::validate_device_type(device_type)?;
+            
+            log::info!("Using OpenVINO Execution Provider with device: {}", device_type);
+            
+            // Get cache directory from environment (set by calling application)
+            // No path validation needed - application provides safe app_data_dir path
+            let mut provider = OpenVINOExecutionProvider::default()
+                .with_device_type(device_type);
+            
+            if let Ok(cache_dir) = std::env::var("OPENVINO_CACHE_DIR") {
+                if !cache_dir.is_empty() {
+                    log::info!("OpenVINO cache directory: {}", cache_dir);
+                    // Ensure directory exists
+                    if let Err(e) = std::fs::create_dir_all(&cache_dir) {
+                        log::warn!("Failed to create cache directory: {}", e);
+                    } else {
+                        provider = provider.with_cache_dir(&cache_dir);
+                    }
+                }
+            } else {
+                log::info!("OPENVINO_CACHE_DIR not set, caching disabled");
+            }
+            
+            vec![provider.build()]
+        } else {
+            vec![CPUExecutionProvider::default().build()]
+        };
 
         // Try quantized version first if requested, fallback to regular version
         let model_filename = if try_quantized {
@@ -469,5 +544,57 @@ impl ParakeetModel {
         })?;
 
         Ok(timestamped_result)
+    }
+}
+
+/// Builder for creating a [`ParakeetModel`] with optional configurations.
+pub struct ParakeetModelBuilder {
+    model_dir: PathBuf,
+    quantized: bool,
+    use_openvino: bool,
+    device: Option<String>,
+}
+
+impl ParakeetModelBuilder {
+    /// Creates a new builder for the specified model directory.
+    pub fn new<P: AsRef<Path>>(model_dir: P) -> Self {
+        Self {
+            model_dir: model_dir.as_ref().to_path_buf(),
+            quantized: false,
+            use_openvino: false,
+            device: None,
+        }
+    }
+
+    /// Sets whether to use quantized (INT8) models.
+    pub fn quantized(mut self, quantized: bool) -> Self {
+        self.quantized = quantized;
+        self
+    }
+
+    /// Enables OpenVINO execution provider with the specified device.
+    ///
+    /// The device can be "CPU", "GPU", "NPU", or "AUTO".
+    pub fn with_openvino(mut self, device: impl Into<String>) -> Self {
+        self.use_openvino = true;
+        self.device = Some(device.into());
+        self
+    }
+
+    /// Internal helper to set OpenVINO parameters.
+    pub(crate) fn set_openvino(mut self, use_openvino: bool, device: Option<String>) -> Self {
+        self.use_openvino = use_openvino;
+        self.device = device;
+        self
+    }
+
+    /// Builds the [`ParakeetModel`] with the configured parameters.
+    pub fn build(self) -> Result<ParakeetModel, ParakeetError> {
+        ParakeetModel::load(
+            self.model_dir,
+            self.quantized,
+            self.use_openvino,
+            self.device,
+        )
     }
 }
